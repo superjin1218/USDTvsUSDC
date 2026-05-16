@@ -2,6 +2,7 @@
 
 import * as React from "react";
 import Image from "next/image";
+import { useRouter } from "next/navigation";
 import {
   ArrowRightLeft,
   Coins,
@@ -10,6 +11,7 @@ import {
   TrendingUp,
 } from "lucide-react";
 
+import { refreshDashboard } from "@/app/actions";
 import {
   type DashboardSnapshot,
   type PairCoinKey,
@@ -27,6 +29,7 @@ import {
 } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 
 const STALE_THRESHOLD_HOURS = 36;
@@ -445,6 +448,18 @@ function WindowBattleCard({
 export function DashboardView({ snapshot, renderedAt }: DashboardViewProps) {
   const [highlightedCoinKey, setHighlightedCoinKey] =
     React.useState<PairCoinKey | null>(null);
+  const router = useRouter();
+  const [isRefreshing, startRefresh] = React.useTransition();
+
+  const handleRefresh = React.useCallback(() => {
+    startRefresh(async () => {
+      // Expire the cached CoinGecko/DefiLlama fetches, then re-render the
+      // server component so the homepage pulls fresh live data now.
+      await refreshDashboard();
+      router.refresh();
+    });
+  }, [router]);
+
   const isStale =
     new Date(renderedAt).getTime() - new Date(snapshot.generatedAt).getTime() >
     STALE_THRESHOLD_HOURS * 60 * 60 * 1000;
@@ -542,6 +557,20 @@ export function DashboardView({ snapshot, renderedAt }: DashboardViewProps) {
                 <p className="text-sm text-[#8b95a1]">
                   {formatTimestamp(snapshot.generatedAt)}
                 </p>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={handleRefresh}
+                  disabled={isRefreshing}
+                  aria-busy={isRefreshing}
+                  className="mt-1 w-fit"
+                >
+                  <RefreshCw
+                    className={cn("h-3.5 w-3.5", isRefreshing && "animate-spin")}
+                  />
+                  {isRefreshing ? "Refreshing…" : "Refresh data"}
+                </Button>
                 {showFallbackState ? (
                   <Badge className="mt-1 w-fit rounded-full bg-[rgba(254,152,0,0.14)] px-3 py-1 text-[#f57800] shadow-none">
                     Data may be stale

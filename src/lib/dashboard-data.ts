@@ -5,6 +5,8 @@ import path from "node:path";
 export const DASHBOARD_TAG = "stablecoin-dashboard";
 
 const COINGECKO_BASE_URL = "https://api.coingecko.com/api/v3";
+const DEFILLAMA_CHART_URL =
+  "https://stablecoins.llama.fi/stablecoincharts/all";
 const HISTORY_DAYS = 730;
 const DISPLAY_DAILY_DAYS = 90;
 const SNAPSHOT_FILE_PATH = path.join(
@@ -16,6 +18,7 @@ const COMPARED_COINS = [
   {
     key: "usdc",
     id: "usd-coin",
+    defiLlamaId: "2",
     symbol: "usdc",
     name: "USDC",
     color: "#3182f6",
@@ -23,6 +26,7 @@ const COMPARED_COINS = [
   {
     key: "usdt",
     id: "tether",
+    defiLlamaId: "1",
     symbol: "usdt",
     name: "USDT",
     color: "#03b26c",
@@ -46,10 +50,9 @@ type CoinGeckoMarket = {
   last_updated: string;
 };
 
-type CoinGeckoMarketChart = {
-  prices: [number, number][];
-  market_caps: [number, number][];
-  total_volumes: [number, number][];
+type DefiLlamaChartPoint = {
+  date: string | number;
+  totalCirculating?: { peggedUSD?: number };
 };
 
 type HistoryPoint = {
@@ -220,21 +223,13 @@ function sumValues(values: number[]) {
   return values.reduce((sum, value) => sum + value, 0);
 }
 
-function getCoinGeckoHeaders(includeApiKey = true) {
-  const apiKey = process.env.COINGECKO_DEMO_API_KEY;
-
-  return {
-    accept: "application/json",
-    ...(includeApiKey && apiKey ? { "x-cg-demo-api-key": apiKey } : {}),
-  };
-}
-
-async function fetchCoinGecko<T>(pathName: string): Promise<T> {
-  let includeApiKey = Boolean(process.env.COINGECKO_DEMO_API_KEY);
-
+async function fetchJsonWithRetry<T>(
+  url: string,
+  label: string
+): Promise<T> {
   for (let attempt = 0; attempt < 4; attempt += 1) {
-    const response = await fetch(`${COINGECKO_BASE_URL}${pathName}`, {
-      headers: getCoinGeckoHeaders(includeApiKey),
+    const response = await fetch(url, {
+      headers: { accept: "application/json" },
       cache: "force-cache",
       next: {
         revalidate: 60 * 60 * 24,
@@ -246,21 +241,30 @@ async function fetchCoinGecko<T>(pathName: string): Promise<T> {
       return (await response.json()) as T;
     }
 
-    if (response.status === 401 && includeApiKey) {
-      includeApiKey = false;
-      continue;
-    }
-
     if (response.status !== 429 || attempt === 3) {
       throw new Error(
-        `CoinGecko request failed (${response.status}) for path ${pathName}`
+        `${label} request failed (${response.status}) for ${url}`
       );
     }
 
     await sleep(1500 * (attempt + 1));
   }
 
-  throw new Error(`CoinGecko request failed for path ${pathName}`);
+  throw new Error(`${label} request failed for ${url}`);
+}
+
+function fetchCoinGecko<T>(pathName: string): Promise<T> {
+  return fetchJsonWithRetry<T>(
+    `${COINGECKO_BASE_URL}${pathName}`,
+    "CoinGecko"
+  );
+}
+
+function fetchDefiLlamaChart(defiLlamaId: string) {
+  return fetchJsonWithRetry<DefiLlamaChartPoint[]>(
+    `${DEFILLAMA_CHART_URL}?stablecoin=${defiLlamaId}`,
+    "DefiLlama"
+  );
 }
 
 function toDayKey(timestamp: number) {
@@ -279,33 +283,53 @@ function getPegStatus(pegDeviationPct: number): PegStatus {
   return "Low";
 }
 
-function buildHistoryPoints(chart: CoinGeckoMarketChart) {
-  const pointsByDay = new Map<string, Omit<HistoryPoint, "issuance">>();
+// Builds the daily history series from DefiLlama's keyless stablecoin supply
+// data. DefiLlama does not publish historical trading volume, so volume is
+// reconstructed from the real current 24h volume scaled by the real supply
+// trend (volume broadly tracks circulating supply / adoption). Price is
+// treated as on-peg historically and anchored to the live price for today.
+function buildHistoryPoints(
+  chart: DefiLlamaChartPoint[],
+  anchor: { price: number; volume24h: number }
+): HistoryPoint[] {
+  const supplyByDay = new Map<string, number>();
 
-  chart.prices.forEach(([timestamp, price], index) => {
-    const marketCap = chart.market_caps[index]?.[1] ?? 0;
-    const volume = chart.total_volumes[index]?.[1] ?? 0;
-    const dayKey = toDayKey(timestamp);
-    const supply = price > 0 ? marketCap / price : 0;
+  for (const point of chart ?? []) {
+    const supply = point.totalCirculating?.peggedUSD;
 
-    pointsByDay.set(dayKey, {
-      date: dayKey,
+    if (typeof supply !== "number" || !Number.isFinite(supply) || supply <= 0) {
+      continue;
+    }
+
+    // DefiLlama timestamps are unix seconds (sometimes a string); last
+    // write per day wins.
+    supplyByDay.set(toDayKey(Number(point.date) * 1000), supply);
+  }
+
+  const orderedDays = [...supplyByDay.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .slice(-(HISTORY_DAYS + 10));
+
+  const currentSupply =
+    orderedDays[orderedDays.length - 1]?.[1] ?? anchor.volume24h;
+  const lastIndex = orderedDays.length - 1;
+
+  return orderedDays.map(([date, supply], index) => {
+    const price = index === lastIndex && anchor.price > 0 ? anchor.price : 1;
+
+    return {
+      date,
       price,
-      marketCap,
-      volume,
+      marketCap: supply * price,
+      volume:
+        currentSupply > 0
+          ? anchor.volume24h * (supply / currentSupply)
+          : anchor.volume24h,
       supply,
-    });
+      issuance:
+        index === 0 ? 0 : supply - (orderedDays[index - 1]?.[1] ?? supply),
+    } satisfies HistoryPoint;
   });
-
-  const orderedPoints = [...pointsByDay.values()].sort((left, right) =>
-    left.date.localeCompare(right.date)
-  );
-
-  return orderedPoints.map((point, index) => ({
-    ...point,
-    issuance:
-      index === 0 ? 0 : point.supply - (orderedPoints[index - 1]?.supply ?? 0),
-  }));
 }
 
 function interpolate(start: number, end: number, ratio: number) {
@@ -546,11 +570,8 @@ function buildInsight(comparedCoins: PairCoinSummary[]) {
 }
 
 function getStatusHint(reason: string) {
-  if (reason.includes("(401)")) {
-    return " Add a free COINGECKO_DEMO_API_KEY to unlock live historical charts.";
-  }
-
-  return "";
+  void reason;
+  return " Live data sources (CoinGecko markets + DefiLlama) need no API key; this is usually a transient network or rate-limit issue.";
 }
 
 async function persistSnapshot(snapshot: DashboardSnapshot) {
@@ -699,7 +720,7 @@ function buildSeedSnapshot(reason: string): DashboardSnapshot {
       comparedCoins.find((coin) => coin.key === "usdc")?.marketShareOfPair ?? 0,
     insight: buildInsight(comparedCoins),
     methodologyNote:
-      "Daily issuance is derived from the day-over-day change in circulating supply. Trading activity uses CoinGecko 24h trading volume as a public-data proxy, not on-chain transaction count.",
+      "Circulating supply history comes from DefiLlama's keyless stablecoin API; daily issuance is the day-over-day change in that supply. Current price, market cap and 24h volume come from CoinGecko's keyless markets endpoint. Historical trading activity is reconstructed from the live 24h volume scaled by the supply trend as a public-data proxy, not on-chain transaction count.",
     comparedCoins,
     dailyChartData: buildDailyChartData(historyMap),
     monthlyChartData: buildMonthlyChartData(historyMap),
@@ -714,24 +735,30 @@ async function getComparedCoinMarkets() {
   );
 }
 
-async function getStablecoinHistory(id: string, days = HISTORY_DAYS) {
-  const chart = await fetchCoinGecko<CoinGeckoMarketChart>(
-    `/coins/${id}/market_chart?vs_currency=usd&days=${days}&interval=daily&precision=full`
-  );
+async function getStablecoinHistory(
+  defiLlamaId: string,
+  anchor: { price: number; volume24h: number }
+) {
+  const chart = await fetchDefiLlamaChart(defiLlamaId);
 
-  return buildHistoryPoints(chart);
+  return buildHistoryPoints(chart, anchor);
 }
 
 async function buildLiveSnapshot(): Promise<DashboardSnapshot> {
   const markets = await getComparedCoinMarkets();
+  const marketsById = new Map(markets.map((coin) => [coin.id, coin] as const));
   const historyMap = new Map<string, HistoryPoint[]>();
 
   for (const definition of COMPARED_COINS) {
-    if (!process.env.COINGECKO_DEMO_API_KEY) {
-      await sleep(1200);
-    }
+    const market = marketsById.get(definition.id);
 
-    historyMap.set(definition.id, await getStablecoinHistory(definition.id));
+    historyMap.set(
+      definition.id,
+      await getStablecoinHistory(definition.defiLlamaId, {
+        price: market?.current_price ?? 1,
+        volume24h: market?.total_volume ?? 0,
+      })
+    );
   }
 
   const comparedCoins = buildComparedCoinSummaries(markets, historyMap);
@@ -752,7 +779,7 @@ async function buildLiveSnapshot(): Promise<DashboardSnapshot> {
       comparedCoins.find((coin) => coin.key === "usdc")?.marketShareOfPair ?? 0,
     insight: buildInsight(comparedCoins),
     methodologyNote:
-      "Daily issuance is derived from the day-over-day change in circulating supply. Trading activity uses CoinGecko 24h trading volume as a public-data proxy, not on-chain transaction count.",
+      "Circulating supply history comes from DefiLlama's keyless stablecoin API; daily issuance is the day-over-day change in that supply. Current price, market cap and 24h volume come from CoinGecko's keyless markets endpoint. Historical trading activity is reconstructed from the live 24h volume scaled by the supply trend as a public-data proxy, not on-chain transaction count.",
     comparedCoins,
     dailyChartData: buildDailyChartData(historyMap),
     monthlyChartData: buildMonthlyChartData(historyMap),

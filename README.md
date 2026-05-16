@@ -35,21 +35,21 @@ Open `http://localhost:3000`.
 ## Environment variables
 
 - `CRON_SECRET`: shared secret used by `/api/cron/refresh`
-- `COINGECKO_DEMO_API_KEY`: free CoinGecko demo key used for live historical chart data
+
+No third-party API key is required. Live data uses CoinGecko's keyless markets endpoint plus DefiLlama's keyless stablecoin API.
 
 ## Production deployment on Vercel
 
 1. Import the project into Vercel.
 2. Add `CRON_SECRET` in the project environment variables.
-3. Add `COINGECKO_DEMO_API_KEY` if you want live historical charts instead of the bundled fallback snapshot.
-4. Deploy.
+3. Deploy.
 
 The included [vercel.json](./vercel.json) runs the refresh route once per day at `0 1 * * *` UTC.
 
 ## Notes
 
-- The homepage is runtime-rendered and uses cached CoinGecko fetches.
+- The homepage is runtime-rendered and uses cached, keyless data fetches.
 - The chart hover card is synchronized across the daily charts and across the monthly charts.
-- CoinGecko's historical endpoints currently return `401` without a demo key, so local or production deployments should set `COINGECKO_DEMO_API_KEY` for live history.
+- Circulating-supply history comes from DefiLlama's keyless stablecoin API; current price, market cap and 24h volume come from CoinGecko's keyless markets endpoint. If either is briefly unreachable the app falls back to the bundled snapshot.
 - Daily issuance is derived from the day-over-day change in circulating supply.
-- Trading activity uses CoinGecko `24h trading volume`, not on-chain transaction count.
+- Historical trading activity is reconstructed from the live 24h volume scaled by the supply trend as a public-data proxy, not on-chain transaction count.
